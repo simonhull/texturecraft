@@ -1,8 +1,8 @@
 //! Which layers lay something down at one texel, for R + click on the model
 
 use super::{
-    Acc, BlendMode, Channel, Content, EvaluationInputs, Inputs, LayerId, NCH, NO_TRI, Node, ProjectorDepthCache, TILE, Texel, baked_view,
-    evaluation_channels, evaluation_fields, mix_group, plan, prepare_generators,
+    Acc, BlendMode, Channel, Content, EvaluationInputs, Inputs, LayerId, NCH, NO_TRI, Node, ProjectorDepthCache, TILE, Texel, baked_view, evaluation_channels,
+    evaluation_fields, mix_group, plan, prepare_generators,
 };
 
 /// Below this weight a layer leaves the texel unchanged (one 16-bit step)

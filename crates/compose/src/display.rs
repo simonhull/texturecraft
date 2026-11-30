@@ -394,7 +394,12 @@ mod tests {
         // A 64² set with no AO channel shows the baked AO in Orm's red.
         let comp = Composite::new(&[], 64);
         let red = |baked: &BakedMaps| {
-            tile_bytes(&comp, &display_view(baked, &comp), AoMixing::Multiply, DisplayKind::Orm, 0, 0).as_chunks::<4>().0.iter().map(|px| px[0]).collect::<Vec<_>>()
+            tile_bytes(&comp, &display_view(baked, &comp), AoMixing::Multiply, DisplayKind::Orm, 0, 0)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[0])
+                .collect::<Vec<_>>()
         };
         let bake = |res: u32| {
             // A dark 1-texel crease in every 8 columns.
@@ -417,8 +422,14 @@ mod tests {
         let comp = Composite { block_scales: set.block_scales(), height: 256, ..Composite::new(&[], 512) };
         let ao = (0..512 * 256).map(|i| if (i % 512u32).is_multiple_of(4) { 0.0 } else { 1.0 }).collect();
         let baked = BakedMaps { resolution: 512, maps: [(BakedMap::AmbientOcclusion, std::sync::Arc::new(ao))].into() };
-        let red =
-            |tx: u32| tile_bytes(&comp, &display_view(&baked, &comp), AoMixing::Multiply, DisplayKind::Orm, tx, 0).as_chunks::<4>().0.iter().map(|px| px[0]).collect::<Vec<_>>();
+        let red = |tx: u32| {
+            tile_bytes(&comp, &display_view(&baked, &comp), AoMixing::Multiply, DisplayKind::Orm, tx, 0)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[0])
+                .collect::<Vec<_>>()
+        };
         // 1001 is read texel for texel.
         assert!(red(0).iter().enumerate().all(|(i, v)| *v == if (i % 64).is_multiple_of(4) { 0 } else { 255 }));
         // 1002 (texels 256..320): each texel covers 4 baked columns, one of them a crease,
