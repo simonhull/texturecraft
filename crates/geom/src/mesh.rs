@@ -388,10 +388,12 @@ impl Mesh {
     }
 
     /// Give every index its corner's tangent: the first corner of a vertex sets its tangent,
-    /// and each further distinct tangent gets a copy of the vertex.
+    /// and each further tangent that is not the same ([`same_corner_tangent`]) as one the vertex
+    /// or one of its copies already carries gets a copy of the vertex.
     fn split_by_corner_tangents(&mut self, corners: &[Vec4]) {
         let mut first: Vec<Option<Vec4>> = vec![None; self.positions.len()];
-        let mut copies: std::collections::HashMap<(u32, [u32; 4]), u32> = std::collections::HashMap::new();
+        // Per split vertex, its copies and their tangents (few vertices have any).
+        let mut copies: std::collections::HashMap<u32, Vec<(Vec4, u32)>> = std::collections::HashMap::new();
         for (k, tangent) in corners.iter().enumerate() {
             let Some(&v) = self.indices.get(k) else { continue };
             let Some(seen) = first.get_mut(v as usize) else { continue };
@@ -400,8 +402,15 @@ impl Mesh {
                     *seen = Some(*tangent);
                     v
                 }
-                Some(t) if t.to_array().map(f32::to_bits) == tangent.to_array().map(f32::to_bits) => continue,
-                Some(_) => *copies.entry((v, tangent.to_array().map(f32::to_bits))).or_insert_with(|| self.duplicate_vertex(v as usize)),
+                Some(t) if same_corner_tangent(*t, *tangent) => continue,
+                Some(_) => match copies.get(&v).and_then(|c| c.iter().find(|(t, _)| same_corner_tangent(*t, *tangent))) {
+                    Some((_, copy)) => *copy,
+                    None => {
+                        let copy = self.duplicate_vertex(v as usize);
+                        copies.entry(v).or_default().push((*tangent, copy));
+                        copy
+                    }
+                },
             };
             if let Some(t) = self.tangents.get_mut(vertex as usize) {
                 *t = *tangent;
@@ -612,6 +621,20 @@ const UNTOUCHED_BITANGENT: [f32; 3] = [0.0, 1.0, 0.0];
 const UNTOUCHED_MAGNITUDE: f32 = 1.0;
 /// The untouched frame as `set_tangent_encoded` would see it.
 const UNTOUCHED_CORNER: Vec4 = Vec4::new(1.0, 0.0, 0.0, -1.0);
+
+/// Largest distance between two corner tangents of one vertex that still counts as one tangent.
+/// MikkTSpace can give the corners of one smooth vertex frames that differ only by float
+/// rounding (about 1e-7; seen next to a UV sphere's poles, where quads meet degenerate
+/// triangles). Splitting those would add vertices that change nothing but the vertex count and
+/// the wireframe. A real difference (another orientation or smoothing group) is orders of
+/// magnitude larger, and tests hold every corner to MikkTSpace's tangent within 1e-4.
+const SAME_CORNER_TANGENT: f32 = 1.0e-5;
+
+/// Whether corner tangents `a` and `b` are one tangent: the same bitangent sign, and directions
+/// within [`SAME_CORNER_TANGENT`].
+fn same_corner_tangent(a: Vec4, b: Vec4) -> bool {
+    a.w == b.w && (a.truncate() - b.truncate()).length_squared() <= SAME_CORNER_TANGENT * SAME_CORNER_TANGENT
+}
 
 /// The bitangent sign all corners of a triangle take: the sign most of the corners MikkTSpace
 /// reached carry (the first reached corner's on a tie), or the first corner's when it reached
@@ -860,6 +883,20 @@ mod tests {
         let mut again = m.clone();
         again.compute_tangents();
         assert_eq!(again, m, "a mesh already split splits no further");
+    }
+
+    /// Corner tangents that differ only by float rounding stay one vertex; a real difference in
+    /// direction or sign splits it.
+    #[test]
+    fn rounding_noise_between_corner_tangents_does_not_split_a_vertex() {
+        let t = Vec4::new(0.6, 0.0, 0.8, 1.0);
+        let noisy = t + Vec4::new(1.0e-7, -1.0e-7, 0.0, 0.0);
+        let turned = Vec4::new(0.8, 0.0, 0.6, 1.0);
+        for (second, vertices) in [(noisy, 4), (turned, 5), (t * Vec4::new(1.0, 1.0, 1.0, -1.0), 5)] {
+            let mut m = quad();
+            m.split_by_corner_tangents(&[t, t, t, t, second, t]);
+            assert_eq!(m.vertex_count(), vertices, "second corner tangent {second}");
+        }
     }
 
     /// Splitting vertices by corner tangent survives hostile meshes: a trailing corner MikkTSpace
