@@ -179,6 +179,7 @@ impl BakedView<'_> {
         self.maps.maps.contains_key(&m)
     }
 
+    /// The first component of [`BakedView::sample`] (a scalar map's value).
     pub fn scalar(&self, m: BakedMap, x: u32, y: u32) -> Option<f32> {
         self.sample(m, x, y).map(|v| v[0])
     }
@@ -224,6 +225,7 @@ struct CachedLevel {
 }
 
 impl CachedLevel {
+    /// Bytes the averaged level holds (what counts against [`MAX_LEVEL_BYTES`]).
     fn bytes(&self) -> usize {
         self.level.len() * size_of::<f32>()
     }

@@ -82,6 +82,7 @@ pub fn area_downsample(src: &[f32], from: (u32, u32), comps: usize, to: (u32, u3
 mod tests {
     use super::*;
 
+    /// Whether `a` and `b` hold the same values within float rounding.
     fn close(a: &[f32], b: &[f32]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
     }
