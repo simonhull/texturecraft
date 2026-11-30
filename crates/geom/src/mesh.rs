@@ -860,6 +860,32 @@ mod tests {
         assert_eq!(again, m, "a mesh already split splits no further");
     }
 
+    /// Splitting vertices by corner tangent survives hostile meshes: a trailing corner MikkTSpace
+    /// never sees, a non-finite UV at the split vertex, a zero-area triangle on it, and vertex
+    /// colors. No panic, every attribute keeps one entry per vertex, every index stays in range,
+    /// tangents stay finite, and at most one copy is made per corner.
+    #[test]
+    fn hostile_meshes_split_by_corner_tangents_without_panicking() {
+        for edit in 0..5 {
+            let mut m = bowtie();
+            match edit {
+                0 => m.indices.push(0),
+                1 => m.uvs[0] = Vec2::new(f32::NAN, 0.5),
+                2 => m.indices.extend([0, 0, 4]),
+                3 => (m.colors, m.indices) = (vec![Vec4::new(1.0, 0.0, 0.0, 1.0); m.vertex_count()], vec![0, 1, 2, 0, 4, 3]),
+                _ => m.indices = vec![0, 1, 2, 0, 4, 3, 0, 0, 0, 0, 2, 1],
+            }
+            let (corners, before) = (m.indices.len(), m.vertex_count());
+            m.compute_tangents();
+            let n = m.vertex_count();
+            assert!(n <= before + corners, "edit {edit}: {n} vertices from {before} and {corners} corners");
+            assert_eq!((m.normals.len(), m.uvs.len(), m.tangents.len()), (n, n, n), "edit {edit}");
+            assert!(m.colors.is_empty() || m.colors.len() == n, "edit {edit}: {} colors for {n} vertices", m.colors.len());
+            assert!(m.indices.iter().all(|i| (*i as usize) < n), "edit {edit}: {:?}", m.indices);
+            assert!(m.tangents.iter().all(|t| t.is_finite()), "edit {edit}: {:?}", m.tangents);
+        }
+    }
+
     #[test]
     fn bounds_of_a_material_cover_only_its_triangles() {
         let m = quad();
