@@ -466,4 +466,28 @@ mod tests {
         assert_eq!(v.scalar(BakedMap::Curvature, 64, 0), Some(mean));
     }
 
+    /// Hostile bakes and sizes (no data, a zero or huge resolution, non-finite values, empty
+    /// readers) give a view that reads None or a value, never a panic.
+    #[test]
+    fn hostile_bakes_and_sizes_read_without_panicking() {
+        let nan = BakedMaps { resolution: 16, maps: [(BakedMap::Normal, Arc::new(vec![f32::NAN; 16 * 16 * 3]))].into() };
+        let zero = BakedMaps { resolution: 0, maps: [(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; 64]))].into() };
+        let huge = BakedMaps { resolution: u32::MAX, maps: [(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; 64]))].into() };
+        let empty = BakedMaps { resolution: 16, maps: [(BakedMap::Curvature, Arc::new(Vec::new()))].into() };
+        let all = [BakedMap::Normal, BakedMap::AmbientOcclusion, BakedMap::Curvature, BakedMap::Id];
+        for b in [&nan, &zero, &huge, &empty] {
+            for (read, working) in [((0, 0), (0, 0)), ((4, 4), (4, 4)), ((u32::MAX, 1), (1, u32::MAX)), ((3, 7), (16, 16))] {
+                let v = b.view(read, working, &BlockScales::default(), &all);
+                for m in all {
+                    for (x, y) in [(0, 0), (2, 1), (u32::MAX, u32::MAX)] {
+                        let _ = v.sample(m, x, y);
+                    }
+                }
+            }
+        }
+        // A NaN normal is not renormalised into a direction: it stays non-finite, and the
+        // display's range check drops it.
+        let v = nan.view((4, 4), (4, 4), &BlockScales::default(), &[BakedMap::Normal]);
+        assert!(v.sample(BakedMap::Normal, 0, 0).is_some_and(|n| n.iter().all(|c| c.is_nan())));
+    }
 }
