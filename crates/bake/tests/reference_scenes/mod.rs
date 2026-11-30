@@ -144,6 +144,16 @@ fn degrees_between(a: Vec3, b: Vec3) -> f32 {
     a.cross(b).length().atan2(a.dot(b)).to_degrees()
 }
 
+/// The largest of `errors`, 0 when there are none, after asserting that every one is finite.
+/// `f32::max` ignores NaN, so a plain `fold(0.0, f32::max)` over an all-NaN bake (a failed or
+/// uninitialised map) reads as zero error and passes; this panics instead, naming `what`.
+fn max_error(errors: impl IntoIterator<Item = f32>, what: &str) -> f32 {
+    errors.into_iter().fold(0.0, |worst, error| {
+        assert!(error.is_finite(), "{what}: a sampled error is {error}, not finite (the baked map holds NaN or infinity)");
+        worst.max(error)
+    })
+}
+
 /// Four standard deviations of a mean over `samples` draws whose variance is at most `variance`
 fn four_sigma(variance: f32, samples: usize) -> f32 {
     4.0 * (variance / samples as f32).sqrt()
@@ -418,7 +428,7 @@ pub fn height_of_a_step(tracer: &dyn Tracer) {
         let mut settings = height_settings(32, normalization);
         cage(&mut settings, 0.1, 0.1);
         let output = bake_with(tracer, &low, Some(&high), &settings);
-        let worst = texels.iter().map(|t| (scalar(&output, BakedMap::Height, t.index) - expected(offset(t))).abs()).fold(0.0, f32::max);
+        let worst = max_error(texels.iter().map(|t| (scalar(&output, BakedMap::Height, t.index) - expected(offset(t))).abs()), "step height");
         eprintln!("step height {normalization:?}: worst error {worst:.2e}");
         // Exact up to single-precision ray distances
         assert!(worst < 1e-5, "step height {normalization:?}: off by {worst}");
@@ -439,14 +449,16 @@ pub fn height_of_a_spherical_cap(tracer: &dyn Tracer) {
     // The high poly interpolates the cap linearly over cells of 0.01. Away from the rim the
     // error is at most ½ h² max|∇²f| = ½ · 1e-4 · 1.9 < 1e-4 (|f''| = 1/(1 − r²)^{3/2} ≤ 1.9
     // for r ≤ 0.58); within two cells of the rim the kink in the cap breaks that bound.
-    let mut worst = 0.0f32;
-    for texel in texels(&low, 128, BakeAntialiasing::None) {
-        let p = texel.surfaces[0].pos;
-        if ((p.x * p.x + p.z * p.z).sqrt() - rim).abs() < 2.0 * CELL {
-            continue;
-        }
-        worst = worst.max((scalar(&output, BakedMap::Height, texel.index) - (0.5 + cap(p.x, p.z))).abs());
-    }
+    let worst = max_error(
+        texels(&low, 128, BakeAntialiasing::None).into_iter().filter_map(|texel| {
+            let p = texel.surfaces[0].pos;
+            if ((p.x * p.x + p.z * p.z).sqrt() - rim).abs() < 2.0 * CELL {
+                return None;
+            }
+            Some((scalar(&output, BakedMap::Height, texel.index) - (0.5 + cap(p.x, p.z))).abs())
+        }),
+        "spherical cap height",
+    );
     eprintln!("spherical cap height: worst error {worst:.2e}");
     assert!(worst < 2e-4, "spherical cap height off by {worst}");
 }
@@ -481,8 +493,11 @@ pub fn tangent_normal_of_a_tilted_plane(tracer: &dyn Tracer) {
         let output = bake_with(tracer, &low, Some(&high), &settings);
         let expected = pack(Vec3::new(n.dot(tangent), n.dot(bitangent), n.dot(Vec3::Y)));
         let texels = texels(&low, 32, BakeAntialiasing::None);
-        let worst = texels.iter().map(|t| (vector(&output, BakedMap::Normal, t.index) - expected).abs().max_element()).fold(0.0, f32::max);
-        let worst_world = texels.iter().map(|t| (vector(&output, BakedMap::WorldNormal, t.index) - pack(n)).abs().max_element()).fold(0.0, f32::max);
+        // `Vec3::max_element` ignores NaN components too, so check the components before reducing them
+        let worst =
+            max_error(texels.iter().flat_map(|t| (vector(&output, BakedMap::Normal, t.index) - expected).abs().to_array()), "tilted plane tangent normal");
+        let worst_world =
+            max_error(texels.iter().flat_map(|t| (vector(&output, BakedMap::WorldNormal, t.index) - pack(n)).abs().to_array()), "tilted plane world normal");
         eprintln!("tilted plane, {name} UVs: expected {expected:?}, worst error {worst:.2e}, world normal {worst_world:.2e}");
         assert!(worst < 1e-5, "{name} UVs: tangent-space normal off by {worst} (expected {expected:?})");
         assert!(worst_world < 1e-5, "{name} UVs: world normal off by {worst_world}");
@@ -497,13 +512,15 @@ pub fn world_normal_and_position(tracer: &dyn Tracer) {
     settings.maps.position.parameters.normalization = texturecraft_core::PositionMode::BoundingBox;
     let output = bake_with(tracer, &low, None, &settings);
     let (minimum, maximum) = low.bounds();
-    let (mut normal_error, mut position_error) = (0.0f32, 0.0f32);
+    let (mut normal_errors, mut position_errors) = (Vec::new(), Vec::new());
     for texel in texels(&low, 64, BakeAntialiasing::Subsampling2x2) {
         let normal = texel.mean_vector(|s| pack(s.nrm));
         let position = texel.mean_vector(|s| (s.pos - minimum) / (maximum - minimum));
-        normal_error = normal_error.max((vector(&output, BakedMap::WorldNormal, texel.index) - normal).abs().max_element());
-        position_error = position_error.max((vector(&output, BakedMap::Position, texel.index) - position).abs().max_element());
+        normal_errors.extend((vector(&output, BakedMap::WorldNormal, texel.index) - normal).abs().to_array());
+        position_errors.extend((vector(&output, BakedMap::Position, texel.index) - position).abs().to_array());
     }
+    let normal_error = max_error(normal_errors, "world normal");
+    let position_error = max_error(position_errors, "position");
     eprintln!("world normal worst error {normal_error:.2e}, position {position_error:.2e}");
     assert!(normal_error < 1e-5 && position_error < 1e-5, "world normal {normal_error}, position {position_error}");
 }
@@ -570,8 +587,10 @@ pub fn opacity_of_a_hole(tracer: &dyn Tracer) {
         let output = bake_with(tracer, &low, Some(&high), &settings);
         let inside = |s: &Surface| (x0..x1).contains(&s.pos.x) && (z0..z1).contains(&s.pos.z);
         let texels = texels(&low, 32, antialiasing);
-        let worst =
-            texels.iter().map(|t| (scalar(&output, BakedMap::Opacity, t.index) - t.mean(|s| if inside(s) { 0.0 } else { 1.0 })).abs()).fold(0.0, f32::max);
+        let worst = max_error(
+            texels.iter().map(|t| (scalar(&output, BakedMap::Opacity, t.index) - t.mean(|s| if inside(s) { 0.0 } else { 1.0 })).abs()),
+            "opacity of a hole",
+        );
         let partial = texels.iter().filter(|t| (0.01..0.99).contains(&scalar(&output, BakedMap::Opacity, t.index))).count();
         eprintln!("opacity of a hole, {antialiasing:?}: worst error {worst:.2e}, {partial} partial texels");
         assert!(worst < 1e-6, "opacity {antialiasing:?} off by {worst}");
@@ -597,7 +616,8 @@ pub fn partly_covered_texels_average_only_their_covered_subsamples(tracer: &dyn 
     let output = bake_with(tracer, &low, None, &settings(SIZE, antialiasing, &[BakedMap::WorldNormal]));
     let texels = texels(&low, SIZE, antialiasing);
     let partial = texels.iter().filter(|t| t.surfaces.len() < 16).count();
-    let worst = texels.iter().map(|t| (vector(&output, BakedMap::WorldNormal, t.index) - pack(Vec3::Y)).abs().max_element()).fold(0.0, f32::max);
+    let worst =
+        max_error(texels.iter().flat_map(|t| (vector(&output, BakedMap::WorldNormal, t.index) - pack(Vec3::Y)).abs().to_array()), "partly covered texels");
     eprintln!("partly covered texels: {partial} of {}, worst error {worst:.2e}", texels.len());
     // Every border texel of the 32 × 32 grid is partly covered
     assert_eq!(partial, 4 * (SIZE as usize - 1), "partly covered texels");
@@ -738,7 +758,7 @@ fn round_trip(tracer: &dyn Tracer, low: &Mesh, label: &str) {
             })
             .collect(),
     );
-    let mixed_max = mixed_errors.iter().copied().fold(0.0, f32::max);
+    let mixed_max = max_error(mixed_errors.iter().copied(), "mixed-sign round trip");
     // The display maximum is derived (see above) from half-float rounding, widened by the float error
     let epsilon = 2.0f32.powi(-11);
     let max_bound = (epsilon / (1.0 - epsilon)).asin().to_degrees() + float_max;
@@ -784,12 +804,12 @@ pub fn mixed_tangent_signs_decode_like_the_viewport(tracer: &dyn Tracer) {
     let gbuffer = UvGBuffer::new(&low, 0, 32, 32);
     let covered: Vec<usize> = (0..32 * 32).filter(|index| gbuffer.covered(*index)).collect();
     assert!(covered.len() > 300, "{} texels covered", covered.len());
-    let worst = covered
-        .iter()
-        .map(|&index| {
+    let worst = max_error(
+        covered.iter().map(|&index| {
             degrees_between(to_world(viewport_frame(&low, gbuffer.tri[index], gbuffer.bary[index]), unpack(vector(&output, BakedMap::Normal, index))), n)
-        })
-        .fold(0.0, f32::max);
+        }),
+        "mixed tangent signs",
+    );
     eprintln!("mirrored UVs at a shared vertex: the viewport decodes the tilted plane up to {worst:.2}° off");
     assert!(worst < 0.1, "the viewport decodes the bake up to {worst}° off where mirrored UVs meet at a vertex");
 }
@@ -974,7 +994,7 @@ pub fn tangent_normals_agree_across_a_uv_seam(tracer: &dyn Tracer) {
     let output = bake_with(tracer, &low, Some(&high), &settings);
 
     let half = low.triangle_count() as u32 / 2;
-    let (mut tangent_worst, mut world_worst, mut points) = (0.0f32, 0.0f32, 0);
+    let (mut tangent_errors, mut world_errors, mut points) = (Vec::new(), Vec::new(), 0);
     // Seam θ = 0 (= 2π) and θ = π, at heights y
     for seam in [0.0f32, 1.0] {
         for step in -9..=9 {
@@ -989,12 +1009,59 @@ pub fn tangent_normals_agree_across_a_uv_seam(tracer: &dyn Tracer) {
             };
             let (first, first_world) = decoded(uv_first, 0..half);
             let (second, second_world) = decoded(uv_second, half..2 * half);
-            tangent_worst = tangent_worst.max(degrees_between(first, second));
-            world_worst = world_worst.max(degrees_between(first_world, second_world));
+            tangent_errors.push(degrees_between(first, second));
+            world_errors.push(degrees_between(first_world, second_world));
             points += 1;
         }
     }
+    let tangent_worst = max_error(tangent_errors, "UV seam tangent normals");
+    let world_worst = max_error(world_errors, "UV seam world normals");
     eprintln!("UV seam ({points} points): decoded tangent normals differ by at most {tangent_worst:.2}°, world normals by {world_worst:.2}°");
     assert!(tangent_worst < 2.5, "decoded tangent-space normals differ by {tangent_worst}° across the seam");
     assert!(world_worst < 5.0, "world-space normals differ by {world_worst}° across the seam");
+}
+
+#[cfg(test)]
+mod max_error_tests {
+    use super::max_error;
+
+    /// The reduction the scenes used before `max_error`: `f32::max` skips NaN, so a map that is
+    /// entirely NaN reads as zero error.
+    fn old_reduction(errors: &[f32]) -> f32 {
+        errors.iter().copied().fold(0.0, f32::max)
+    }
+
+    /// An all-NaN map passed the old reduction (worst 0, below any tolerance)
+    #[test]
+    fn the_old_reduction_hides_an_all_nan_map() {
+        assert_eq!(old_reduction(&[f32::NAN; 4]), 0.0);
+    }
+
+    /// The helper refuses NaN instead of reducing it to zero
+    #[test]
+    #[should_panic(expected = "not finite")]
+    fn max_error_rejects_an_all_nan_map() {
+        max_error([f32::NAN; 4], "nan map");
+    }
+
+    /// One NaN among finite errors is refused too, as is infinity
+    #[test]
+    #[should_panic(expected = "not finite")]
+    fn max_error_rejects_a_single_nan_and_infinity() {
+        max_error([0.1, f32::NAN, 0.2], "one nan");
+    }
+
+    /// Infinity is refused
+    #[test]
+    #[should_panic(expected = "not finite")]
+    fn max_error_rejects_infinity() {
+        max_error([0.1, f32::INFINITY], "infinity");
+    }
+
+    /// Finite errors reduce to their maximum, and none to zero
+    #[test]
+    fn max_error_is_the_maximum_of_finite_errors() {
+        assert_eq!(max_error([0.1, 0.4, 0.2], "finite"), 0.4);
+        assert_eq!(max_error([], "empty"), 0.0);
+    }
 }
