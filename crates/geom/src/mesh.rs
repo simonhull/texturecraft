@@ -366,7 +366,9 @@ impl Mesh {
         let n = self.positions.len();
         let usable = self.indices.iter().all(|&i| (i as usize) < n) && !crate::unwrap::all_triangles_degenerate(self);
         let faces = if usable { self.tangent_faces() } else { Vec::new() };
-        let mut g = Mikk { mesh: self, faces, corners: vec![UNTOUCHED_CORNER; self.indices.len()], reached: vec![false; self.indices.len()] };
+        // The per-corner buffers (17 bytes a corner) are only needed when MikkTSpace runs.
+        let corners = if usable { self.indices.len() } else { 0 };
+        let mut g = Mikk { mesh: self, faces, corners: vec![UNTOUCHED_CORNER; corners], reached: vec![false; corners] };
         if usable && mikktspace::generate_tangents(&mut g) {
             let (mut corners, reached) = (g.corners, g.reached);
             for (triangle, reached) in corners.as_chunks_mut::<3>().0.iter_mut().zip(reached.as_chunks::<3>().0) {
