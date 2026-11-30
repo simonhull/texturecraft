@@ -136,9 +136,12 @@ fn pack(normal: Vec3) -> Vec3 {
     normal * 0.5 + Vec3::splat(0.5)
 }
 
-/// The angle between two directions, in degrees
+/// The angle between two directions, in degrees. `atan2(|a × b|, a · b)` rather than
+/// `acos(a · b)`: in single precision a dot product within 2⁻²⁴ of 1 rounds to 1, so `acos`
+/// cannot resolve angles below about 0.02°, which is the size of the float errors measured here.
 fn degrees_between(a: Vec3, b: Vec3) -> f32 {
-    a.normalize().dot(b.normalize()).clamp(-1.0, 1.0).acos().to_degrees()
+    let (a, b) = (a.normalize(), b.normalize());
+    a.cross(b).length().atan2(a.dot(b)).to_degrees()
 }
 
 /// Four standard deviations of a mean over `samples` draws whose variance is at most `variance`
@@ -403,11 +406,13 @@ pub fn height_of_a_step(tracer: &dyn Tracer) {
     let texels = texels(&low, 32, BakeAntialiasing::None);
     let offset = |t: &Texel| if t.surfaces[0].pos.x < 0.0 { 0.05 } else { -0.03 };
     // Manual with divisor 1: 0.5 + h. Ray distances (frontal = rear = 0.1): 0.5 + h / 0.2.
-    // Min/max: the two steps are the extremes, 1 and 0.
-    let cases: [(HeightNormalization, &dyn Fn(f32) -> f32); 3] = [
+    // Min/max: the two steps are the extremes, 1 and 0. Relative to the low poly (the default):
+    // symmetric about zero height, ±0.05 (the larger offset) mapped to 0..1, so (h + 0.05) / 0.1.
+    let cases: [(HeightNormalization, &dyn Fn(f32) -> f32); 4] = [
         (HeightNormalization::Manual, &|h| 0.5 + h),
         (HeightNormalization::RelativeToRayDistances, &|h| 0.5 + h / 0.2),
         (HeightNormalization::RelativeToMinMax, &|h| if h > 0.0 { 1.0 } else { 0.0 }),
+        (HeightNormalization::RelativeToLowMesh, &|h| (h + 0.05) / 0.1),
     ];
     for (normalization, expected) in cases {
         let mut settings = height_settings(32, normalization);
@@ -621,17 +626,27 @@ fn to_world((t, b, n): (Vec3, Vec3, Vec3), tangent_space: Vec3) -> Vec3 {
     (t * tangent_space.x + b * tangent_space.y + n * tangent_space.z).normalize()
 }
 
-/// The baked normal as the viewport reads it. `compose::display::tile_bytes` re-orients the
-/// (flat) painted normal onto the baked one with `core::blend::rnm` and stores
-/// `(v · 255 + 0.5) as u8`; the shader's `snorm8` reads that byte as `(byte − 128) / 127`.
+/// `v` rounded to the nearest half float (11 significant bits), for values in −1..1. Half floats
+/// below 2⁻¹⁴ are subnormal with a fixed step of 2⁻²⁴, which the `max` keeps.
+fn to_half(v: f32) -> f32 {
+    if v == 0.0 {
+        return 0.0;
+    }
+    let step = 2.0f32.powf(v.abs().log2().floor() - 10.0).max(2.0f32.powi(-24));
+    (v / step).round() * step
+}
+
+/// The baked normal as the viewport reads it. The display's `DisplayKind::Normal` tile
+/// (`compose::display`) re-orients the (flat) painted normal onto the baked one with
+/// `core::blend::rnm`, unpacks it to −1..1 (`v · 2 − 1`, clamped) and stores each component as a
+/// half float; `shade_mesh` clamps and normalizes it, and its `rnm` onto a flat height normal
+/// leaves it unchanged.
 ///
-/// This models the display's unsigned packing from before #278 (which moves to signed bytes
-/// around 128) by copying it rather than calling it, so a change to that packing must be
-/// mirrored here.
+/// This copies that packing rather than calling it (the bake crate does not depend on
+/// `compose`), so a change to the display's normal format must be mirrored here.
 fn viewport_tangent_normal(baked: Vec3) -> Vec3 {
     let shown = texturecraft_core::blend::rnm(baked.to_array(), [0.5, 0.5, 1.0]);
-    let byte = |v: f32| f32::from((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
-    Vec3::from(shown.map(|v| ((byte(v) - 128.0) / 127.0).clamp(-1.0, 1.0))).normalize()
+    Vec3::from(shown.map(|v| to_half((v * 2.0 - 1.0).clamp(-1.0, 1.0)))).normalize()
 }
 
 /// The high poly's shading normal where the bake's transfer ray from `surface` lands: from
@@ -675,13 +690,10 @@ fn percentiles(mut angles: Vec<f32>) -> [f32; 3] {
 /// must be the high-poly normal the transfer ray hit.
 ///
 /// Float decoding isolates the conventions: the bake and the viewport build the same frame, so
-/// the error is rounding. The 8-bit display path adds quantization and a bias: for a component
-/// c the display stores `round(255 (½ + ½c))` = `127.5 (1 + c) + e` with |e| ≤ ½, and the
-/// shader's `snorm8` reads it as `(byte − 128) / 127` = `c + (c/2 + e − ½) / 127`, off by at
-/// most `(1 − c/2) / 127`: 0.0079 at c = 0, growing to 0.0118 as c falls towards −1. Where the
-/// high poly tilts at most θ from the low normal, |x|, |y| ≤ sin θ and z ≥ cos θ, so the error
-/// vector is at most `ε = √(2 (1 + ½ sin θ)² + (1 − ½ cos θ)²) / 127` long and turns the decoded
-/// direction by at most `asin(ε / (1 − ε))`: 0.77° for θ = 15°. The float error adds to that.
+/// the error is rounding. The display path adds half-float quantization: each component c in
+/// −1..1 is rounded to 11 significant bits, off by at most `2⁻¹¹ |c|`, so the error vector is at
+/// most `ε = 2⁻¹¹ |v|` long (|v| ≈ 1) and turns the decoded direction by at most
+/// `asin(ε / (1 − ε))` ≈ 0.028°. The float error adds to that.
 ///
 /// Triangles whose vertices disagree on the bitangent sign are reported apart: the bake takes
 /// the sign of their first vertex, the viewport interpolates it (see
@@ -727,12 +739,11 @@ fn round_trip(tracer: &dyn Tracer, low: &Mesh, label: &str) {
             .collect(),
     );
     let mixed_max = mixed_errors.iter().copied().fold(0.0, f32::max);
-    // The 8-bit maximum is derived (see above) from the measured tilt, widened by the float error
-    let (sin, cos) = (tilt[2] + float_max).to_radians().sin_cos();
-    let epsilon = (2.0 * (1.0 + 0.5 * sin).powi(2) + (1.0 - 0.5 * cos).powi(2)).sqrt() / 127.0;
+    // The display maximum is derived (see above) from half-float rounding, widened by the float error
+    let epsilon = 2.0f32.powi(-11);
     let max_bound = (epsilon / (1.0 - epsilon)).asin().to_degrees() + float_max;
     eprintln!(
-        "normal round trip ({label}, {} texels, {missed} missed, bump tilt p50 {:.1}° max {:.1}°): float p50 {float_p50:.4}° p99 {float_p99:.4}° max {float_max:.4}°; 8-bit p50 {p50:.3}° p99 {p99:.3}° max {max:.3}° (bound {max_bound:.3}°); {} texels on mixed-sign triangles, float max {mixed_max:.3}°",
+        "normal round trip ({label}, {} texels, {missed} missed, bump tilt p50 {:.1}° max {:.1}°): float p50 {float_p50:.5}° p99 {float_p99:.5}° max {float_max:.5}°; display p50 {p50:.4}° p99 {p99:.4}° max {max:.4}° (bound {max_bound:.4}°); {} texels on mixed-sign triangles, float max {mixed_max:.3}°",
         float_errors.len(),
         tilt[0],
         tilt[2],
@@ -740,10 +751,10 @@ fn round_trip(tracer: &dyn Tracer, low: &Mesh, label: &str) {
     );
     assert_eq!(missed, 0, "{label}: transfer rays that found no high poly");
     // Single-precision rounding of hit points, frames and the 0..1 packing. These limits, and the
-    // 8-bit p50 and p99 below, are fitted to the measured errors with some margin, not derived.
-    assert!(float_p99 < 0.05 && float_max < 0.1, "{label}: float decoding p99 {float_p99}°, max {float_max}°");
-    assert!(p50 < 0.45 && p99 < 0.75, "{label}: 8-bit decoding p50 {p50}°, p99 {p99}°");
-    assert!(max < max_bound, "{label}: 8-bit decoding max {max}° (bound {max_bound}°)");
+    // display p50 and p99 below, are fitted to the measured errors with some margin, not derived.
+    assert!(float_p99 < 0.002 && float_max < 0.005, "{label}: float decoding p99 {float_p99}°, max {float_max}°");
+    assert!(p50 < 0.005 && p99 < 0.02, "{label}: display decoding p50 {p50}°, p99 {p99}°");
+    assert!(max < max_bound, "{label}: display decoding max {max}° (bound {max_bound}°)");
 }
 
 /// Whether the vertices of `triangle` disagree on the bitangent sign
