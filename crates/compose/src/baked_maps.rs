@@ -17,6 +17,15 @@ pub struct BakedMaps {
 }
 
 impl BakedMaps {
+    /// How many averaged levels of this bake's maps the shared level cache holds. A cache
+    /// probe for tests: a pass that made a [`BakedMaps::view`] leaves levels behind, one that
+    /// never made a view leaves none.
+    #[doc(hidden)]
+    pub fn cached_level_count(&self) -> usize {
+        let cache = LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.entries.iter().filter(|c| self.maps.values().any(|data| std::ptr::eq(c.source.as_ptr(), Arc::as_ptr(data)))).count()
+    }
+
     /// Sample a working atlas texel without resampling the stored bake (nearest; see
     /// [`BakedMaps::view`] for reads below the baked resolution)
     pub fn sample_working(&self, map: BakedMap, x: u32, y: u32, size: (u32, u32), scales: &BlockScales) -> Option<[f32; 3]> {

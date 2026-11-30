@@ -5289,7 +5289,7 @@ pub fn mask_values_into(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)], imag
 /// Mask values at texture-set coordinates, in request order; None without an enabled mask
 /// Uncovered and out-of-range texels read zero; neighbourhood filters also evaluate surrounding texels
 pub fn mask_at(inputs: &Inputs, id: LayerId, texels: &[(u32, u32)]) -> Option<Vec<f32>> {
-    let baked = baked_view(inputs);
+    let source = inputs;
     let projectors = ProjectorDepthCache::default();
     let inputs = &mut EvaluationInputs::new(inputs, &projectors);
     let mask = layer_mask(inputs.project, id).filter(|mask| mask.enabled)?;
@@ -5309,6 +5309,9 @@ pub fn mask_at(inputs: &Inputs, id: LayerId, texels: &[(u32, u32)]) -> Option<Ve
     if requested.is_empty() {
         return Some(output);
     }
+
+    // Made once, before the parallel loop, and only for a request that reads something
+    let baked = baked_view(source);
 
     let channels = evaluation_channels(inputs, inputs.project.texture_set(inputs.ts).map(|set| set.channel_list()).unwrap_or_default());
 
@@ -6370,6 +6373,31 @@ mod tests {
             assert!((f32::from(preview_value) / 255.0 - sparse_value).abs() <= 0.5 / 255.0 + 1e-6);
             assert!((atlas[(y * 128 + x) as usize] - sparse_value).abs() <= 1e-6);
         }
+    }
+
+    /// A bake larger than the set, so a view of it averages a level.
+    fn bake_larger_than_the_set() -> BakedMaps {
+        BakedMaps { resolution: 128, maps: [(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; 128 * 128]))].into() }
+    }
+
+    #[test]
+    fn mask_at_builds_no_baked_levels_without_valid_texels() {
+        let mut fixture = fixture();
+        fixture.baked = bake_larger_than_the_set();
+        let layer = fill_layer(&mut fixture.project, [1.0; 3], 1.0);
+        fixture.project.layer_mut(layer).unwrap().mask = Some(Mask::new(MaskBackground::Black));
+        let images = ImageStore::default();
+        let inputs = inputs(&fixture, &images, None);
+        assert_eq!(fixture.baked.cached_level_count(), 0);
+
+        // An empty request, and one whose texels all lie outside the set, average nothing
+        assert_eq!(mask_at(&inputs, layer, &[]), Some(Vec::new()));
+        assert_eq!(mask_at(&inputs, layer, &[(u32::MAX, 0)]), Some(vec![0.0]));
+        assert_eq!(fixture.baked.cached_level_count(), 0, "no valid texel, no averaged levels");
+
+        // A real request does read the averaged level
+        assert_eq!(mask_at(&inputs, layer, &[(1, 1)]), Some(vec![0.0]));
+        assert!(fixture.baked.cached_level_count() > 0);
     }
 
     #[test]
