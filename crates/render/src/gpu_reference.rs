@@ -8,16 +8,15 @@ mod reference_scenes;
 use crate::gpu_bake::GpuBaker;
 
 /// The GPU baker, or None (test skipped) when this machine has no hardware adapter. The adapter
-/// is requested as `GpuBaker` requests it (high performance, software renderers refused). Only
-/// its absence skips: with an adapter, any GPU bake error, a WGSL compile error in `bake.wgsl`
-/// included, makes the bake fall back to the CPU, which `bake_with` reports as a failure.
+/// is chosen by `headless::adapter()`, as `GpuBaker` chooses its own, so `WGPU_ADAPTER_NAME` and
+/// `WGPU_POWER_PREF` apply to the probe and the bake alike (software renderers are refused). Only
+/// the absence of a hardware adapter skips: with one, any GPU bake error, a WGSL compile error in
+/// `bake.wgsl` included, makes the bake fall back to the CPU, which `bake_with` reports as a failure.
 fn gpu() -> Option<GpuBaker> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
-    let info = match pollster::block_on(instance.request_adapter(&options)) {
+    let info = match crate::headless::adapter() {
         Ok(adapter) => adapter.get_info(),
         Err(error) => {
-            eprintln!("skipping: no GPU adapter: {error}");
+            eprintln!("skipping: {error}");
             return None;
         }
     };
