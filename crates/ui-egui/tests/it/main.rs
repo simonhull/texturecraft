@@ -1,15 +1,21 @@
 //! One integration-test executable avoids linking the same dependencies for every feature.
 //! Keep feature tests in their own modules; the standalone ui_snapshots.rs target remains available.
 
+mod agent_requests;
 mod alpha_parameters;
+mod alpha_slot;
 mod anchor_point;
+mod auto_rebake;
 mod bake_job_mesh;
 mod bake_live_preview;
 mod bake_map_rows;
 mod bake_mode;
 mod bake_presets;
+mod bake_preview;
 mod bake_reset_menus;
 mod bake_sync;
+mod baking_log;
+mod brush_cursor_2d;
 mod brush_drag;
 mod brush_section_reset;
 mod camera_views;
@@ -20,6 +26,7 @@ mod color_selection_editor;
 mod compare_mask_rows;
 mod curvature_generator;
 mod display_environment;
+mod display_panel;
 mod display_post_effects;
 mod effect_rows;
 mod effect_sliders;
@@ -32,6 +39,7 @@ mod export_overrides;
 mod export_progress;
 mod export_reference_texts;
 mod export_settings;
+mod export_shader_parameters;
 mod export_template_guards;
 mod export_usd_asset;
 mod file_dialogs;
@@ -41,13 +49,16 @@ mod fill_projection_rows;
 mod fill_support;
 mod fill_symmetry_rows;
 mod filter_picker;
+mod flatpak_updates;
 mod folder_properties;
 mod frame_selection;
+mod generator_bake_note;
 mod generator_panel;
 mod generator_picker;
 mod help_menu_664;
 mod high_poly_loading;
 mod history_panel;
+mod i18n_build;
 mod import_resources;
 mod inactive_set_hint;
 mod instance_properties;
@@ -58,6 +69,8 @@ mod layer_rename;
 mod layer_toolbar;
 mod layers_panel;
 mod levels_editor;
+mod library_theme;
+mod list_panels;
 mod log_panel_680;
 mod mask_export;
 mod mask_fill_rows;
@@ -68,6 +81,8 @@ mod nav_buttons;
 mod new_project_baked_maps;
 mod new_project_window;
 mod output_templates;
+mod paint_hint_lines;
+mod paint_tool_tabs;
 mod panel_header;
 mod path_in_view;
 mod path_list;
@@ -83,17 +98,24 @@ mod rail;
 mod reference_order;
 mod rename_anchor;
 mod reset_ui;
+mod resources_updater;
 mod sample_project;
 mod settings_window;
+mod shader_panel;
 mod shelf_click;
+mod shelf_drag_ghost;
 mod shelf_drop;
 mod shelf_hover_preview;
+mod shelf_menu;
 mod shelf_panel;
+mod shelf_second;
+mod shelf_updates;
 mod shift_lines_2d;
 mod shift_lines_3d;
 mod shortcut_keys;
 mod shortcut_list;
 mod side_panels;
+mod size_pressure;
 mod skew_paint;
 mod smudge_channels;
 mod snapped_lines;
@@ -103,6 +125,7 @@ mod temp_dir;
 mod template_invert;
 mod templates_681;
 mod tool_availability;
+mod tool_material;
 mod tool_settings_saved;
 mod toolbar;
 mod user_smart_mask;
@@ -191,6 +214,24 @@ fn assert_list_leaves_the_wheel_and_closes(harness: &mut Harness<'_, TextureCraf
 
     click_at(harness, egui::pos2(button.min.x - OUTSIDE_OFFSET, button.min.y));
     assert!(!egui::Popup::is_any_open(&harness.ctx), "a click outside closes the list");
+}
+
+/// Maximum frames to wait for a test condition
+const STEP_UNTIL_FRAMES: usize = 4000;
+/// Time to yield to background workers between frames
+const STEP_UNTIL_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Step frames until `done` holds, up to a generous limit
+fn step_until(harness: &mut Harness<'_, TextureCraftApp>, expected_event: &str, done: impl Fn(&TextureCraftApp) -> bool) {
+    for _ in 0..STEP_UNTIL_FRAMES {
+        harness.run_steps(1);
+        if done(harness.state()) {
+            return;
+        }
+
+        std::thread::sleep(STEP_UNTIL_PAUSE);
+    }
+    panic!("{expected_event} did not happen");
 }
 
 /// Presses and releases the primary button at `at` without moving, as a pointer click does

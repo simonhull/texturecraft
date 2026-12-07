@@ -6,6 +6,8 @@ use texturecraft_engine::core::{BakedMap, Channel, ChannelBlend, NormalFormat};
 use crate::docking::Dock;
 use crate::keymap::Keymap;
 use crate::saved_search::SavedSearch;
+use crate::shelf_custom_preview::ShelfCustomPreview;
+use crate::shelf_favorite::ShelfFavorite;
 use crate::shelf_panes::ShelfPanes;
 use crate::shelf_view::ShelfView;
 
@@ -14,11 +16,13 @@ mod import_row;
 mod library_location;
 mod project_config;
 mod resource_usage;
+mod resources_updater;
 pub use import_resources::ImportResources;
 pub use import_row::ImportRow;
 pub use library_location::LibraryLocation;
 pub use project_config::ProjectConfig;
 pub use resource_usage::ResourceUsage;
+pub use resources_updater::ResourcesUpdater;
 
 mod console_line;
 mod export_job;
@@ -81,14 +85,6 @@ pub enum ViewLayout {
     Only2D,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum PropsTab {
-    #[default]
-    Brush,
-    Alpha,
-    Material,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Windows {
     pub export: bool,
@@ -115,6 +111,9 @@ pub struct Windows {
     /// File > Import resources: the files added so far, imported by Import.
     #[serde(skip)]
     pub import_resources: Option<ImportResources>,
+    /// The Resources Updater: the project's image resources and whether their files changed on disk.
+    #[serde(skip)]
+    pub resources_updater: Option<ResourcesUpdater>,
     /// What waits on the unsaved-changes dialog: save, don't save or cancel.
     #[serde(skip)]
     pub unsaved: Option<Unsaved>,
@@ -149,13 +148,19 @@ pub struct Prefs {
     pub ui_scale: f32,
     /// Minutes between autosaves of a modified project (0: off; desktop).
     pub autosave_minutes: u32,
-    /// Maximum recent projects retained (0 disables the history, capped at 100).
+    /// Maximum recent projects retained (0 disables the history).
     pub recent_projects_limit: u16,
     /// UI language code (`i18n::LANGUAGES`), or `i18n::SYSTEM_LANGUAGE` to follow the system.
     pub language: String,
     /// Viewport texture resolution: 0 full, 1 half, 2 quarter of each texture set's size (lighter
     /// on GPU memory and uploads for 4K and 8K sets; painting and export keep full resolution).
     pub viewport_texture: u8,
+    /// Prefer GPU layer compositing in the material viewport where available.
+    pub gpu_compositing: bool,
+    /// Megabytes of GPU memory cached layer inputs may hold (0: Auto, no limit until the GPU refuses an allocation).
+    pub gpu_memory_budget_mb: u32,
+    /// Show a coarse view of the whole material before its detailed CPU tiles arrive.
+    pub material_start_preview: bool,
     /// Interface brightness (the views keep their own background).
     pub brightness: crate::theme::Brightness,
     /// The colour of what is on, chosen or focused.
@@ -170,11 +175,17 @@ pub struct Prefs {
     pub reserved_cores: u32,
     /// Maximum decompressed project size accepted on open, in GiB (at least one).
     pub project_open_limit_gib: u32,
-    /// Percent of the free RAM a project save may hold at once (desktop; 1 to 100).
+    /// Percentage of free RAM available to a project save on desktop (0 to 100).
+    /// A stored zero uses the minimum budget of 1%.
     pub save_ram_percent: u8,
     /// Worker threads for painting, baking and export (desktop; 0: one per logical CPU). Read at
     /// startup, before the first parallel job.
     pub work_threads: u32,
+    /// Undo steps a project keeps; the oldest go beyond them (0: every step).
+    pub undo_history_steps: u32,
+    /// Settings > Preview options > Local cache budget (in MB): a cap on the rebuildable caches in
+    /// MiB. None (Auto) keeps them while the system has memory to spare.
+    pub cache_budget_mib: Option<u32>,
     /// 3D view orbit speed; [`DEFAULT_ROTATION_SPEED`] is the built-in speed.
     pub rotation_speed: f32,
     /// 3D view drag zoom speed (1 is the built-in speed) and whether it runs the other way.
@@ -190,6 +201,22 @@ pub struct Prefs {
     /// The plain background of the 3D and 2D views at Environment Opacity 0 (Settings > General >
     /// Background color): the color at the top and at the bottom, linear RGB.
     pub background: [[f32; 3]; 2],
+    /// The 3D view draws the X, Y and Z axes in its corner.
+    pub show_world_axes: bool,
+    /// Settings > General > Show keyboard helper. Stored only: TextureCraft has no keyboard helper yet.
+    pub show_keyboard_helper: bool,
+    /// Settings > General > Only display the selected material when painting. Stored only: the
+    /// views always show every texture set.
+    pub only_selected_material_when_painting: bool,
+    /// Settings > Baking options > Save preprocessed scene files. Stored only: bakes keep no
+    /// preprocessed scene files.
+    pub save_preprocessed_scene_files: bool,
+    /// Settings > Baking options > Enable live preview baking process.
+    pub live_preview_baking: bool,
+    /// Settings > Preview options > Local cache directory (desktop). Empty or relative uses the
+    /// app's default cache directory. Large temporary files (cooked material maps, MaterialCraft
+    /// hand-offs) go to its `work` folder.
+    pub local_cache_directory: String,
 }
 
 /// The orbit speed the built-in navigation runs at.
@@ -203,8 +230,11 @@ impl Default for Prefs {
             ui_scale: 1.0,
             autosave_minutes: 10,
             recent_projects_limit: 10,
-            language: "en".into(),
+            language: crate::i18n::SYSTEM_LANGUAGE.into(),
             viewport_texture: 0,
+            gpu_compositing: true,
+            gpu_memory_budget_mb: 0,
+            material_start_preview: true,
             brightness: crate::theme::Brightness::default(),
             accent: crate::theme::Accent::default(),
             system_title_bar: false,
@@ -213,6 +243,8 @@ impl Default for Prefs {
             project_open_limit_gib: texturecraft_engine::formats::DEFAULT_PROJECT_OPEN_LIMIT_GIB,
             save_ram_percent: 50,
             work_threads: 0,
+            undo_history_steps: texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS,
+            cache_budget_mib: None,
             rotation_speed: DEFAULT_ROTATION_SPEED,
             zoom_speed: 1.0,
             zoom_inverse: false,
@@ -221,6 +253,12 @@ impl Default for Prefs {
             gpu_raytracing: true,
             libraries: Vec::new(),
             background: texturecraft_render::DEFAULT_BACKGROUND,
+            show_world_axes: true,
+            show_keyboard_helper: true,
+            only_selected_material_when_painting: false,
+            save_preprocessed_scene_files: true,
+            live_preview_baking: true,
+            local_cache_directory: String::new(),
         }
     }
 }
@@ -235,8 +273,13 @@ impl Prefs {
     pub fn apply_resource_limits(&self) {
         texturecraft_engine::formats::set_project_open_limit_gib(self.project_open_limit_gib);
         #[cfg(not(target_arch = "wasm32"))]
-        texturecraft_engine::formats::set_save_resources(self.reserved_cores as usize, self.save_ram_percent);
+        {
+            texturecraft_engine::formats::set_save_resources(self.reserved_cores as usize, self.save_ram_percent);
+            texturecraft_engine::work_folder::set_work_folder(crate::work_cache_folder(&self.local_cache_directory));
+        }
         texturecraft_engine::bake::set_gpu_raytracing(self.gpu_raytracing);
+        texturecraft_engine::history_limit::set_history_steps(self.undo_history_steps);
+        texturecraft_engine::compose::cache_budget::set_cache_limits(self.cache_budget_mib, self.save_ram_percent);
     }
 
     /// Size the shared worker pool to `work_threads` (0 keeps one thread per logical CPU). Only
@@ -375,6 +418,9 @@ pub struct ExportUi {
     /// `file.exportTextures`).
     #[serde(default)]
     pub materialx: bool,
+    /// Also write `<project>_shaders.json`: the shader's settings and the texture sets using it (`shaderParameters` of `file.exportTextures`)
+    #[serde(default)]
+    pub shader_parameters: bool,
     /// Texture sets excluded from export.
     pub skip: Vec<usize>,
     /// Per texture set (by index) overrides of the settings above.
@@ -418,6 +464,9 @@ pub struct ExportUi {
     /// Output templates tab: F2 asked to rename the selected preset.
     #[serde(skip)]
     pub rename_key: bool,
+    /// A text field of the window had the keyboard when the last frame ended
+    #[serde(skip)]
+    pub field_had_keyboard: bool,
     /// Output templates tab: the question waiting for an answer (delete, or drop an unsaved edit).
     #[serde(skip)]
     pub ask: Option<crate::export_templates::Ask>,
@@ -449,6 +498,7 @@ impl Default for ExportUi {
             color_space: String::new(),
             usd_asset: false,
             materialx: false,
+            shader_parameters: false,
             skip: Vec::new(),
             sets: Default::default(),
             owner: Vec::new(),
@@ -463,6 +513,7 @@ impl Default for ExportUi {
             pending_drop: None,
             renaming: None,
             rename_key: false,
+            field_had_keyboard: false,
             ask: None,
             opened_with: None,
             job: None,
@@ -474,7 +525,7 @@ impl Default for ExportUi {
 
 /// The LIST OF EXPORTS console's width when the window opens, as in the reference
 fn default_console_width() -> f32 {
-    300.0
+    crate::export_window::CONSOLE_WIDTH
 }
 
 fn default_export_dir() -> String {
@@ -496,6 +547,18 @@ fn default_split_ratio() -> f32 {
 /// Saved searches start with this share of the Assets panel's pane column while Filter by path is open too
 pub(crate) fn default_shelf_panes_split() -> f32 {
     0.45
+}
+
+/// The share of the Assets panel's width the filter panes take until their edge is dragged
+fn default_shelf_panes_share() -> f32 {
+    0.45
+}
+
+fn deserialize_shelf_panes_share<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    let share = f32::deserialize(deserializer)?;
+
+    // A finite JSON number can overflow f32 and prevent the next settings save
+    Ok(if share.is_finite() { share } else { default_shelf_panes_share() })
 }
 
 fn deserialize_shelf_panes_split<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
@@ -521,7 +584,7 @@ fn default_true() -> bool {
 }
 
 /// The bake layout's version: saved bake docks from an older one load as `Dock::for_baking`
-const BAKE_LAYOUT_VERSION: u32 = 2;
+const BAKE_LAYOUT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
@@ -566,6 +629,10 @@ pub struct UiState {
     /// Window ▸ Hide UI (Tab): only the viewport.
     pub hide_ui: bool,
     pub windows: Windows,
+    /// Mesh Export Options: compute smooth normals on the exported copy, not the project.
+    /// Off by default so an export keeps the project's authored normals unless the user opts in.
+    #[serde(default)]
+    pub mesh_recompute_normals: bool,
     pub uv_zoom: f32,
     pub uv_pan: [f32; 2],
     /// The 2D view's turn, counter-clockwise on screen in radians (Alt+left drag)
@@ -592,10 +659,27 @@ pub struct UiState {
     /// The asset shelf's saved queries, in the order they were saved
     #[serde(default)]
     pub shelf_saved_searches: Vec<SavedSearch>,
+    /// The asset shelf's favorite assets, most recently added first
+    #[serde(default)]
+    pub shelf_favorites: Vec<ShelfFavorite>,
+    /// The asset shelf shows only favorites (the Favorites saved search)
+    #[serde(default)]
+    pub shelf_favorites_only: bool,
+    /// The second Assets panel's search, type and folder, swapped in while it draws
+    #[serde(default)]
+    pub shelf_second: crate::shelf_query::ShelfQuery,
+    /// The asset shelf's automatic updates (its refresh popup)
+    #[serde(default)]
+    pub shelf_updates: crate::shelf_updates::ShelfUpdates,
+    /// Pictures the user picked to show on asset tiles instead of their thumbnails
+    #[serde(default)]
+    pub shelf_custom_previews: Vec<ShelfCustomPreview>,
     /// Saved searches' share of the pane column above Filter by path, set by the splitter between them
     #[serde(default = "default_shelf_panes_split", deserialize_with = "deserialize_shelf_panes_split")]
     pub shelf_panes_split: f32,
-    pub props_tab: PropsTab,
+    /// The share of the Assets panel's width the filter panes take
+    #[serde(default = "default_shelf_panes_share", deserialize_with = "deserialize_shelf_panes_share")]
+    pub shelf_panes_share: f32,
     #[serde(default)]
     pub text: TextUi,
     /// Layer being renamed and the edit buffer.
@@ -655,9 +739,18 @@ pub struct UiState {
     /// The Log panel's shown channel tab
     #[serde(default)]
     pub log_channel: crate::log_panel::LogChannel,
+    /// The Baking Log panel's shown tab
+    #[serde(default)]
+    pub baking_log_tab: crate::baking_log::BakingLogTab,
+    /// Whether the Baking Log keeps only the rows with an issue
+    #[serde(default)]
+    pub baking_log_issues_only: bool,
     /// The project template the last New project was created from (name or label)
     #[serde(default)]
     pub last_template: String,
+    /// The shader compile notice has shown its line on what compiling is, which it shows once
+    #[serde(default)]
+    pub shader_compile_hint_shown: bool,
     /// The selected Log lines (indices into the session log); not saved
     #[serde(skip)]
     pub log_selection: std::collections::BTreeSet<usize>,
@@ -667,14 +760,20 @@ pub struct UiState {
     /// Identity of the log that owns the selected rows.
     #[serde(skip)]
     pub log_id: u64,
+    /// The History panel's last shown container and steps (added so far, done, undone): a change scrolls to the current step
+    #[serde(skip)]
+    pub history_shown: Option<(egui::Id, u64, usize, usize)>,
+    /// The History list's last height in points and whether the current step was on screen in it
+    #[serde(skip)]
+    pub history_view: Option<(f32, bool)>,
+    /// The widest line of each Log tab, measured once per line
+    #[serde(skip)]
+    pub log_widths: crate::log_panel::LogWidthCache,
 }
 
-pub(crate) const MAX_RECENT_PROJECTS: u16 = 100;
-
 impl UiState {
-    /// Keep recent-file history bounded, including values supplied through automation or old settings.
+    /// Keep recent-file history to its limit, including values supplied through automation or old settings.
     pub(crate) fn trim_recent(&mut self) {
-        self.prefs.recent_projects_limit = self.prefs.recent_projects_limit.min(MAX_RECENT_PROJECTS);
         self.recent.truncate(usize::from(self.prefs.recent_projects_limit));
     }
 
@@ -721,6 +820,12 @@ impl UiState {
         self.rail_panel = None;
     }
 
+    /// Reset the workspace and return the interface to the system language.
+    pub(crate) fn reset_ui(&mut self) {
+        self.adopt_layout(Self::default());
+        self.prefs.language.clear();
+    }
+
     /// Take `layout`'s panels, windows and view settings, keeping this state's dialogs, settings, files and shelf query
     pub fn adopt_layout(&mut self, layout: UiState) {
         let keep = std::mem::replace(self, layout);
@@ -735,8 +840,10 @@ impl UiState {
         }
 
         self.export = keep.export;
+        self.mesh_recompute_normals = keep.mesh_recompute_normals;
         self.recent = keep.recent;
         self.last_template = keep.last_template;
+        self.shader_compile_hint_shown = keep.shader_compile_hint_shown;
         self.prefs = keep.prefs;
         self.nav_buttons = keep.nav_buttons;
         self.keymap = keep.keymap;
@@ -752,6 +859,11 @@ impl UiState {
         self.shelf_tab = keep.shelf_tab;
         self.shelf_path = keep.shelf_path;
         self.shelf_saved_searches = keep.shelf_saved_searches;
+        self.shelf_favorites = keep.shelf_favorites;
+        self.shelf_favorites_only = keep.shelf_favorites_only;
+        self.shelf_second = keep.shelf_second;
+        self.shelf_custom_previews = keep.shelf_custom_previews;
+        self.shelf_updates = keep.shelf_updates;
     }
 }
 
@@ -774,6 +886,7 @@ impl Default for UiState {
             selected_baked_map: None,
             hide_ui: false,
             windows: Windows::default(),
+            mesh_recompute_normals: false,
             uv_zoom: 1.0,
             uv_pan: [0.0, 0.0],
             uv_rotation: 0.0,
@@ -786,8 +899,13 @@ impl Default for UiState {
             shelf_view: ShelfView::default(),
             shelf_panes: ShelfPanes::default(),
             shelf_saved_searches: Vec::new(),
+            shelf_favorites: Vec::new(),
+            shelf_favorites_only: false,
+            shelf_second: crate::shelf_query::ShelfQuery::default(),
+            shelf_custom_previews: Vec::new(),
+            shelf_updates: crate::shelf_updates::ShelfUpdates::default(),
             shelf_panes_split: default_shelf_panes_split(),
-            props_tab: PropsTab::Brush,
+            shelf_panes_share: default_shelf_panes_share(),
             text: TextUi::default(),
             rename: None,
             new_project: NewProject::default(),
@@ -810,10 +928,16 @@ impl Default for UiState {
             bake_preset_name: String::new(),
             layout_dialog: None,
             log_channel: crate::log_panel::LogChannel::default(),
+            baking_log_tab: crate::baking_log::BakingLogTab::default(),
+            baking_log_issues_only: false,
             last_template: String::new(),
+            shader_compile_hint_shown: false,
             log_selection: Default::default(),
             log_anchor: None,
             log_id: 0,
+            history_shown: None,
+            history_view: None,
+            log_widths: Default::default(),
         }
     }
 }
@@ -857,6 +981,15 @@ mod tests {
     }
 
     #[test]
+    fn mesh_export_normal_choice_defaults_off_for_older_saved_states() {
+        assert!(!UiState::default().mesh_recompute_normals);
+        let mut saved = serde_json::to_value(UiState::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("mesh_recompute_normals");
+        let loaded: UiState = serde_json::from_value(saved).unwrap();
+        assert!(!loaded.mesh_recompute_normals, "older states keep the project's stored normals unless the user opts in");
+    }
+
+    #[test]
     fn adopting_a_layout_keeps_recent_files_and_user_settings() {
         use crate::frame_gizmo::warp_toolbar::{GizmoMode, GizmoSpace, WarpToolbarSettings};
 
@@ -865,7 +998,9 @@ mod tests {
         ui.warp_toolbar = warp_toolbar;
         ui.export.preset = "Mine".into();
         ui.keymap.insert("file.save".into(), "F5".into());
+        ui.mesh_recompute_normals = false;
         let mut layout = UiState::default();
+        layout.mesh_recompute_normals = true;
         layout.dock.close(crate::docking::Panel::Assets);
 
         ui.adopt_layout(layout);
@@ -874,6 +1009,7 @@ mod tests {
         assert_eq!(ui.recent, vec!["a.tcraft".to_string()]);
         assert_eq!(ui.export.preset, "Mine");
         assert_eq!(ui.keymap.get("file.save").map(String::as_str), Some("F5"));
+        assert!(!ui.mesh_recompute_normals, "a layout does not change the user's export setting");
         assert_eq!(ui.warp_toolbar, warp_toolbar, "loading a layout keeps the user's warp settings");
     }
 
@@ -919,15 +1055,26 @@ mod tests {
     }
 
     #[test]
-    fn adopting_a_layout_keeps_the_shelf_query_and_saved_searches() {
-        let saved = crate::saved_search::SavedSearch { name: "rust".into(), filter: "rust".into(), tab: 2, path: vec!["starter".into()] };
-        let mut ui = UiState { shelf_filter: "rust".into(), shelf_tab: 2, shelf_path: vec!["starter".into()], ..UiState::default() };
+    fn adopting_a_layout_keeps_the_shelf_query_saved_searches_favorites_and_custom_previews() {
+        let saved =
+            crate::saved_search::SavedSearch { name: "rust".into(), filter: "rust".into(), tab: 2, path: vec!["starter".into()], favorites_only: false };
+        let favorite = crate::shelf_favorite::ShelfFavorite { kind: "material".into(), id: "gold".into() };
+        let mut ui =
+            UiState { shelf_filter: "rust".into(), shelf_tab: 2, shelf_path: vec!["starter".into()], shelf_favorites_only: true, ..UiState::default() };
         ui.shelf_saved_searches.push(saved.clone());
+        ui.shelf_favorites.push(favorite.clone());
+        let preview = crate::shelf_custom_preview::ShelfCustomPreview { kind: "material".into(), id: "gold".into(), file: "gold.png".into() };
+        ui.shelf_custom_previews.push(preview.clone());
+        ui.shelf_updates.resources = true;
 
         ui.adopt_layout(UiState::default());
 
         assert_eq!((ui.shelf_filter.as_str(), ui.shelf_tab, ui.shelf_path.as_slice()), ("rust", 2, ["starter".to_string()].as_slice()));
         assert_eq!(ui.shelf_saved_searches, [saved]);
+        assert_eq!(ui.shelf_favorites, [favorite], "favorites are the user's own too");
+        assert!(ui.shelf_favorites_only, "the Favorites search is part of the query");
+        assert_eq!(ui.shelf_custom_previews, [preview], "custom previews are the user's own");
+        assert!(ui.shelf_updates.resources, "automatic updates are a setting, not part of a layout");
     }
 
     #[test]
@@ -970,6 +1117,24 @@ mod tests {
             reloaded.sync_mode_dock();
             assert_eq!(reloaded, ui, "a current layout is not reset again");
         }
+    }
+
+    #[test]
+    fn a_saved_bake_dock_with_the_log_at_the_bottom_gets_the_baking_log_there() {
+        use crate::docking::Panel;
+
+        let mut ui = UiState { mode: Mode::Baking, ..UiState::default() };
+        ui.sync_mode_dock();
+        ui.dock.close(Panel::BakingLog);
+        ui.dock.focus(Panel::Log);
+        let mut saved = serde_json::to_value(&ui).unwrap();
+        saved["bake_layout_version"] = serde_json::json!(2);
+
+        let mut loaded: UiState = serde_json::from_value(saved).unwrap();
+        loaded.sync_mode_dock();
+
+        assert!(loaded.dock.is_visible(Panel::BakingLog), "the Baking Log takes the bottom of the bake layout");
+        assert!(!loaded.dock.is_open(Panel::Log), "the general Log stays in Window > Views");
     }
 
     #[test]
